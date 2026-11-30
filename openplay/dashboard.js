@@ -13,13 +13,16 @@
     winnersStay: false,
     fixedPartner: false, // false = rotating partners, true = fixed pairs (queue order: 1&2, 3&4, ...)
     autoFill: false,    // when true, empty courts fill automatically from the queue
+    pairs: {},          // optional fixed pairs set per player: id -> partner id (stored both ways)
     courtCount: 3,
     setupDone: false,   // false until the courts question has been answered for this session
     shareId: null,      // unique id of this open play's public link (activity?id=...), null = not shared
     shareCreated: null, // when the link was made; it stops working 7 days later
   };
+  const MIN_PLAYERS = 4; // an open play needs at least 4 players before any game can start
   const SHARE_TTL = 7 * 24 * 60 * 60 * 1000;
   let shareT = 0;
+  let pairFx = null; // set while a new pair is being drawn together: { first, mover } player ids
   const load = () => {
     try { const s = JSON.parse(localStorage.getItem(KEY)); if (s && s.players) state = Object.assign(state, s); } catch (e) {}
     syncCourts();
@@ -41,20 +44,64 @@
     t.classList.remove("opacity-0", "translate-y-10");
     clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add("opacity-0", "translate-y-10"), 2200);
   }
+  const playerCount = () => Object.keys(state.players).length;
+  const canStart = () => playerCount() >= MIN_PLAYERS && !!pickUnits(4);
+  const needMore = () => Math.max(0, MIN_PLAYERS - playerCount());
   function enqueue(id) { const p = P(id); p.status = "queue"; p.queuedAt = Date.now(); state.queue.push(id); }
+
+  // ---- Optional fixed pairs: two players can be linked so they always play on the same team ----
+  const partnerOf = (id) => { const t = state.pairs && state.pairs[id]; return t && P(t) && state.pairs[t] === id ? t : null; };
+  // Links two players. The one further back in line is pulled up to sit right behind the other, so a pair is always adjacent.
+  function linkPair(a, b) {
+    state.pairs[a] = b; state.pairs[b] = a;
+    const ia = state.queue.indexOf(a), ib = state.queue.indexOf(b);
+    let first = a, mover = b;
+    if (ia >= 0 && ib >= 0) {
+      if (ib < ia) { first = b; mover = a; }
+      if (Math.abs(ia - ib) > 1) {
+        state.queue = state.queue.filter((x) => x !== mover);
+        state.queue.splice(state.queue.indexOf(first) + 1, 0, mover);
+      }
+    }
+    return { first, mover };
+  }
+  function unlinkPlayer(id) { const t = state.pairs[id]; if (t) delete state.pairs[t]; delete state.pairs[id]; }
+  // Picks the first n players from the queue in line order. A linked pair that is waiting together counts as one unit
+  // (both come on together); a pair that doesn't fit the remaining spots waits and the next units fill in.
+  function pickUnits(n) {
+    const q = state.queue, seen = new Set(), units = [];
+    q.forEach((id) => {
+      if (seen.has(id)) return;
+      const t = partnerOf(id);
+      if (t && q.includes(t)) { units.push([id, t]); seen.add(id); seen.add(t); } else { units.push([id]); seen.add(id); }
+    });
+    const memo = {};
+    const can = (i, need) => {
+      if (need === 0) return true;
+      if (need < 0 || i >= units.length) return false;
+      const k = i * 8 + need; if (k in memo) return memo[k];
+      return (memo[k] = can(i + 1, need) || can(i + 1, need - units[i].length));
+    };
+    const pick = []; let need = n;
+    for (let i = 0; i < units.length && need > 0; i++) {
+      if (units[i].length <= need && can(i + 1, need - units[i].length)) { pick.push(...units[i]); need -= units[i].length; }
+    }
+    return need === 0 ? pick : null;
+  }
 
   // ---- Team pairing: avoid putting recent teammates together ----
   // Each player remembers their last 3 partners (most recent first). Pairing the same two again costs a lot,
   // and the most recent partner costs the most, so the best split of any four players is the one with the lowest cost.
   const RECENT_KEEP = 3, PAIR_COST = [100, 40, 20];
   function pairCost(x, y) {
+    if (state.pairs[x] === y && state.pairs[y] === x) return -1000; // linked pair: always on the same team
     const ix = ((P(x) && P(x).recent) || []).indexOf(y), iy = ((P(y) && P(y).recent) || []).indexOf(x);
     const k = Math.min(ix < 0 ? 99 : ix, iy < 0 ? 99 : iy);
     return k === 99 ? 0 : PAIR_COST[k] || 10;
   }
   // takes four ids, returns them ordered [A1, A2, B1, B2] with the least repeated partnerships
   function arrangeTeams(ids) {
-    if (state.fixedPartner) return ids.slice(); // fixed pairs: keep them as they sit in the queue
+    if (state.fixedPartner && !ids.some(partnerOf)) return ids.slice(); // fixed pairs: keep them as they sit in the queue
     const [a, b, c, d] = ids;
     const options = [[a, b, c, d], [a, c, b, d], [a, d, b, c]]; // first option = queue order wins ties
     let best = options[0], bestCost = Infinity;
@@ -80,12 +127,14 @@
     });
     autoFillCourts();
     save(); render();
-    toast(added ? `${added} added to queue${dupes ? ` · ${dupes} duplicate skipped` : ""}` : dupes ? "Already in the list" : "Enter a name first");
+    const short = needMore();
+    toast(added ? (short ? `${added} added · add ${short} more ${short === 1 ? "player" : "players"} to start (minimum ${MIN_PLAYERS})` : `${added} added to queue${dupes ? ` · ${dupes} duplicate skipped` : ""}`) : dupes ? "Already in the list" : "Enter a name first");
   }
   function removePlayer(id) {
     const p = P(id); if (!p) return;
     state.queue = state.queue.filter((x) => x !== id);
     state.courts.forEach((c) => { if (c.players && c.players.includes(id)) subOut(c, id, true); });
+    unlinkPlayer(id);
     delete state.players[id]; save(); render();
   }
   function toBreak(id) {
@@ -102,8 +151,10 @@
   function skipToFront(id) { state.queue = [id, ...state.queue.filter((x) => x !== id)]; save(); render(); }
   function fillCourt(c) {
     if (c.players) return false;
-    if (state.queue.length < 4) return false;
-    c.players = arrangeTeams(state.queue.splice(0, 4));
+    if (!canStart()) return false;
+    const four = pickUnits(4);
+    state.queue = state.queue.filter((i) => !four.includes(i));
+    c.players = arrangeTeams(four);
     c.players.forEach((id) => (P(id).status = "playing"));
     c.startedAt = Date.now(); return true;
   }
@@ -144,12 +195,20 @@
     rememberPartners(a1, a2); rememberPartners(b1, b2);
     const stay = state.winnersStay && winner ? (winner === "A" ? A : B) : [];
     const go = [...A, ...B].filter((i) => !stay.includes(i));
-    if (stay.length && state.queue.length >= 2) {
-      // losers rotate out; winners stay and face the next two (teams arranged to avoid repeat partners)
+    const nx = stay.length && state.autoFill ? pickUnits(2) : null;
+    if (nx) {
+      // auto-fill ON: losers rotate out; winners stay and face the next two (teams arranged to avoid repeat partners)
+      state.queue = state.queue.filter((i) => !nx.includes(i));
       go.forEach(enqueue);
-      c.players = arrangeTeams([...stay, state.queue.shift(), state.queue.shift()]);
+      c.players = arrangeTeams([...stay, ...nx]);
       c.players.forEach((i) => (P(i).status = "playing"));
       c.startedAt = Date.now();
+    } else if (stay.length) {
+      // auto-fill OFF: the court empties and nothing starts by itself. Losers go to the back; winners wait at the
+      // front of the queue so your next manual start pairs them with the next two in line.
+      go.forEach(enqueue);
+      [...stay].reverse().forEach((i) => { const p = P(i); p.status = "queue"; p.queuedAt = Date.now(); state.queue.unshift(i); });
+      c.players = null; c.startedAt = null;
     } else {
       // winners join the back of the queue first, then the losers right behind them
       const winSide = winner === "A" ? A : winner === "B" ? B : [], loseSide = winner === "A" ? B : winner === "B" ? A : [...A, ...B];
@@ -196,6 +255,33 @@
     $("#mStart").focus();
   }
 
+  // ---- Optional pairing (queue rows) ----
+  function pairAction(id) {
+    const p = P(id); if (!p || p.status !== "queue") return;
+    const pt = partnerOf(id);
+    if (pt) {
+      confirmModal({ title: `Unpair ${esc(p.name)} and ${esc(P(pt).name)}?`, body: "They go back to being matched like everyone else.", label: "Unpair", icon: "fa-link-slash", onYes: () => { unlinkPlayer(id); save(); render(); toast("Unpaired"); } });
+      return;
+    }
+    const opts = state.queue.filter((x) => x !== id && !partnerOf(x));
+    if (!opts.length) { toast("No other unpaired player in the queue to pair with"); return; }
+    openModal(`
+      <h3 class="font-display text-2xl font-bold">Pair ${esc(p.name)} with…</h3>
+      <p class="mt-1 text-sm text-white/60">Optional. Paired players always play on the same team and come on court together. You can unpair them anytime.</p>
+      <ul id="prList" class="mt-4 max-h-[46vh] space-y-2 overflow-y-auto pr-1">${opts.map((q) => `<li>
+        <button data-pr="${q}" class="flex w-full items-center gap-3 rounded-xl border border-white/10 bg-court-700 px-3 py-2.5 text-left transition-colors hover:border-optic focus-visible:border-optic">
+          <span class="min-w-0 flex-1 truncate font-semibold">${esc(P(q).name)}</span>
+          <span class="num shrink-0 text-xs text-white/50">${P(q).wins || 0} W · ${P(q).games} G</span></button></li>`).join("")}</ul>
+      <button id="prCancel" class="mt-4 w-full rounded-xl bg-white/5 px-3 py-2.5 text-sm hover:bg-white/10">Cancel</button>`);
+    $("#prList").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-pr]"); if (!b) return;
+      const other = b.dataset.pr; if (!P(other) || partnerOf(id) || partnerOf(other)) return closeModal();
+      pairFx = linkPair(id, other);
+      save(); render(); closeModal(); toast(`${p.name} & ${P(other).name} are now a pair`);
+    });
+    $("#prCancel").onclick = closeModal;
+  }
+
   // ---- Confirm modal (break, rejoin, remove) ----
   function confirmModal({ title, body, label, icon, danger, onYes }) {
     openModal(`
@@ -227,7 +313,7 @@
 
   // ---- Choose who plays ----
   function pickModal(c) {
-    if (c.players || state.queue.length < 4) return;
+    if (c.players || !canStart()) { if (needMore()) toast(`Need at least ${MIN_PLAYERS} players to start a game`); return; }
     const sel = [];
     openModal(`
       <h3 class="font-display text-2xl font-bold">${esc(c.name)}: choose players</h3>
@@ -300,7 +386,7 @@
       <div class="text-sm text-white/60">${side}</div><div class="mt-1 font-display text-lg font-bold leading-snug">${x}<br>${y}</div></button>`;
     openModal(`
       <h3 class="font-display text-2xl font-bold">${esc(c.name)}: who won?</h3>
-      <p class="mt-1 text-sm text-white/60">${state.winnersStay ? state.fixedPartner ? "Winners stay on court together and face the next two players in line. Losers go to the back of the queue." : "Winners stay on court, split up, and each pairs with one of the next two players in line. Losers go to the back of the queue." : "Winners go to the back of the queue first, then the losers right behind them."}${state.autoFill ? " The next four in line start automatically." : ""}</p>
+      <p class="mt-1 text-sm text-white/60">${state.winnersStay ? (state.autoFill ? (state.fixedPartner ? "Winners stay on court together and face the next two players in line. Losers go to the back of the queue." : "Winners stay on court, split up, and each pairs with one of the next two players in line. Losers go to the back of the queue.") : "Winners move to the front of the queue and losers go to the back. The court stays empty until you start the next game.") : "Winners go to the back of the queue first, then the losers right behind them."}${state.autoFill ? " The next four in line start automatically." : ""}</p>
       <div class="mt-5 grid grid-cols-2 gap-3">${team("A", "Left side", a1, a2)}${team("B", "Right side", b1, b2)}</div>
       <div class="mt-3 flex gap-2">
         <button data-win="" class="flex-1 rounded-xl bg-white/5 px-3 py-2.5 text-sm hover:bg-white/10">End without a winner</button>
@@ -312,13 +398,13 @@
   function settingsModal() {
     openModal(`
       <h3 class="font-display text-2xl font-bold">Settings</h3>
-      <label class="mt-5 block text-sm text-white/70">Number of courts</label>
-      <div class="mt-2 flex items-center gap-4">
+      <label class="mt-5 block text-center text-sm text-white/70">Number of courts</label>
+      <div class="mt-2 flex items-center justify-center gap-4">
         <button id="cMinus" class="h-11 w-11 rounded-xl bg-white/10 text-lg hover:bg-white/20" aria-label="Fewer courts">−</button>
         <span id="cVal" class="num w-8 text-center font-display text-3xl font-bold">${state.courtCount}</span>
         <button id="cPlus" class="h-11 w-11 rounded-xl bg-white/10 text-lg hover:bg-white/20" aria-label="More courts">+</button>
       </div>
-      <p id="cNote" class="mt-2 text-sm text-white/50">Only empty courts can be removed.</p>
+      <p id="cNote" class="mt-2 text-center text-sm text-white/50">Only empty courts can be removed.</p>
       <hr class="my-5 border-white/10" />
       ${(() => { const u = window.DinkShare && window.DinkShare.user(); return u ? `<div class="flex items-center gap-3">
         <span class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-optic/15 text-optic"><i class="fa-solid fa-user"></i></span>
@@ -339,7 +425,7 @@
     $("#btnReset").onclick = () => {
       if (!confirm("Clear all players, courts and history?")) return;
       stopShare(true);
-      state.players = {}; state.queue = []; state.log = []; state.courts.forEach((c) => { c.players = null; c.startedAt = null; });
+      state.players = {}; state.queue = []; state.pairs = {}; state.log = []; state.courts.forEach((c) => { c.players = null; c.startedAt = null; });
       state.setupDone = false; save(); render(); closeModal();
     };
   }
@@ -367,7 +453,7 @@
     const width = !n ? "34rem" : cols === 1 ? "52rem" : cols === 2 ? "64rem" : "76rem";
     const ini = (s) => s.trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
     // pillar heights scale with the window height so the whole screen fits without scrolling
-    const TONE = { 1: { c: "#d7ff3f", h: "clamp(4.5rem,15vh,7rem)", d: 0.45 }, 2: { c: "#cbd5e1", h: "clamp(3.4rem,11vh,5.25rem)", d: 0.25 }, 3: { c: "#e0a458", h: "clamp(2.6rem,8vh,4rem)", d: 0.1 } };
+    const TONE = { 1: { c: "#d7ff3f", h: "clamp(6.5rem,17vh,8rem)", d: 0.45 }, 2: { c: "#cbd5e1", h: "clamp(4.75rem,12vh,6rem)", d: 0.25 }, 3: { c: "#e0a458", h: "clamp(3rem,8vh,4rem)", d: 0.1 } };
     // one pillar per place (1st, 2nd, 3rd); players who tie share it and are stacked vertically above it
     const colG = (k, compact) => {
       const g = tierOf(k), t = TONE[k], first = k === 1, tied = g.length > 1;
@@ -381,7 +467,7 @@
           <div class="rk-fade num text-center text-xs text-white/60" style="animation-delay:${d + 0.1}s"><b class="text-sm text-white">${r.wins} ${r.wins === 1 ? "win" : "wins"}</b> · ${r.games} played</div></div>`;
       };
       return `<div class="flex min-w-0 flex-col items-center">${g.map(who).join("")}
-        <div class="mt-2 w-full overflow-hidden rounded-t-xl" style="height:${compact ? "clamp(1.75rem,5vh,2.75rem)" : t.h}"><div class="rk-rise flex h-full items-start justify-center pt-1 font-display ${compact ? "text-xl" : "text-3xl"} font-extrabold" style="background:linear-gradient(180deg,${t.c},${t.c}40);color:#0b2a24;animation-delay:${t.d}s">${k}</div></div></div>`;
+        <div class="mt-2 w-full shrink-0 overflow-hidden rounded-t-xl" style="height:${compact ? "clamp(1.75rem,5vh,2.75rem)" : t.h}"><div class="rk-rise flex h-full items-start justify-center pt-1 font-display ${compact ? "text-xl" : "text-3xl"} font-extrabold" style="background:linear-gradient(180deg,${t.c},${t.c}40);color:#0b2a24;animation-delay:${t.d}s">${k}</div></div></div>`;
     };
     const row = (r, i) => {
       const pct = r.games ? Math.round((r.wins / r.games) * 100) : 0;
@@ -664,9 +750,9 @@
           <div id="shTabs" class="mt-4 grid grid-cols-2 gap-2 md:grid-cols-1">${Object.entries(SHARE).map(([k, f]) =>
             `<button type="button" data-k="${k}" class="rounded-xl px-3 py-2.5 text-left transition-colors duration-300"><span class="block font-display font-bold">${f.name} <span class="num font-normal opacity-70">${f.ratio}</span></span><span class="block text-xs opacity-70">${f.note}</span></button>`).join("")}</div>
           <div class="mt-4 grid grid-cols-2 gap-2 md:grid-cols-1">
-            <button id="shSave" type="button" disabled class="rounded-xl bg-optic px-3 py-2.5 font-bold text-court-900 hover:bg-optic-dark disabled:opacity-50 md:order-1"><i class="fa-solid fa-download mr-2"></i>Download PNG</button>
-            ${canShare ? `<button id="shShare" type="button" disabled class="col-span-2 rounded-xl border border-optic/50 bg-optic/10 px-3 py-2.5 text-sm font-semibold text-optic hover:bg-optic/20 disabled:opacity-50 md:order-2 md:col-span-1"><i class="fa-solid fa-share-nodes mr-2"></i>Share to Instagram, Facebook…</button>` : ""}
-            <button id="shBack" type="button" class="rounded-xl border border-white/15 px-3 py-2.5 text-sm font-semibold hover:bg-white/10 md:order-3"><i class="fa-solid fa-arrow-left mr-2"></i>Back</button>
+            <button id="shSave" type="button" disabled class="rounded-xl bg-optic px-3 py-2.5 font-bold text-court-900 hover:bg-optic-dark disabled:opacity-50 order-2 md:order-1"><i class="fa-solid fa-download mr-2"></i>Download PNG</button>
+            ${canShare ? `<button id="shShare" type="button" disabled class="col-span-2 rounded-xl border border-optic/50 bg-optic/10 px-3 py-2.5 text-sm font-semibold text-optic hover:bg-optic/20 disabled:opacity-50 order-1 md:order-2 md:col-span-1"><i class="fa-solid fa-share-nodes mr-2"></i>Share to Instagram, Facebook…</button>` : ""}
+            <button id="shBack" type="button" class="rounded-xl border border-white/15 px-3 py-2.5 text-sm font-semibold hover:bg-white/10 order-3 md:order-3"><i class="fa-solid fa-arrow-left mr-2"></i>Back</button>
           </div>
         </div>
       </div>`, true, "58rem");
@@ -727,7 +813,7 @@
     $("#mFinish").onclick = () => {
       const snap = { ranking: buildRanking(all), log: state.log.slice(), players: all.length, duration: Date.now() - started };
       finalizeShare(snap);
-      state.players = {}; state.queue = []; state.log = [];
+      state.players = {}; state.queue = []; state.pairs = {}; state.log = [];
       state.courts.forEach((c) => { c.players = null; c.startedAt = null; });
       state.setupDone = false; save(); render(); resultsModal(snap);
     };
@@ -861,12 +947,13 @@
   </svg>`;
 
   function queueRow(id, i) {
-    const p = P(id);
+    const p = P(id), pt = partnerOf(id);
     return `<li data-pid="${id}" data-zone="queue" class="flex items-center gap-2 py-2 sm:gap-3">
       <span class="num w-5 shrink-0 text-center text-sm font-semibold text-white/45">${i + 1}</span>
-      <div class="min-w-0 flex-1"><div class="truncate font-semibold">${esc(p.name)}</div>
+      <div class="min-w-0 flex-1"><div class="truncate font-semibold">${esc(p.name)}${pt ? ` <span class="text-xs font-normal text-optic"><i class="fa-solid fa-link"></i> ${esc(P(pt).name)}</span>` : ""}</div>
         <div class="num truncate whitespace-nowrap text-[9px] leading-tight text-white/50 min-[400px]:text-[10px] sm:text-xs">${p.wins || 0} ${(p.wins || 0) === 1 ? "win" : "wins"}, ${p.games} played, waiting <span data-since="${p.queuedAt}">${fmt(Date.now() - p.queuedAt)}</span></div></div>
       <div class="flex shrink-0 items-center gap-1.5">
+        <button data-a="pair" data-id="${id}" title="${pt ? `Paired with ${esc(P(pt).name)} (tap to unpair)` : "Pair with a partner (optional)"}" aria-label="${pt ? `Unpair ${esc(p.name)}` : `Pair ${esc(p.name)} with a partner`}" aria-pressed="${!!pt}" class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10 ${pt ? "border-optic/60 bg-optic/15 text-optic hover:bg-optic/25" : "border-white/15 text-white/70 hover:border-white/40 hover:bg-white/10 hover:text-white"}"><i class="fa-solid ${pt ? "fa-link" : "fa-user-group"}"></i></button>
         <button data-a="break" data-id="${id}" title="Take a break" aria-label="Send ${esc(p.name)} on break" class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 text-white/70 transition-colors hover:border-white/40 hover:bg-white/10 hover:text-white [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10"><i class="fa-solid fa-mug-hot"></i></button>
         <button data-a="del" data-id="${id}" title="Remove player" aria-label="Remove ${esc(p.name)}" class="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 text-white/60 transition-colors hover:border-red-400/50 hover:bg-red-500/15 hover:text-red-300 [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10"><i class="fa-solid fa-xmark"></i></button>
       </div></li>`;
@@ -897,21 +984,28 @@
     document.querySelectorAll('[data-a="partner"]').forEach((b) => b.setAttribute("aria-pressed", String((b.dataset.v === "fixed") === state.fixedPartner)));
     $("#segPartner").dataset.mode = state.fixedPartner ? "fixed" : "rotating";
 
+    // minimum-players notice: slides open/closed and the bar fills smoothly (one persistent element, so the transitions run)
+    const have = Math.min(playerCount(), MIN_PLAYERS), mn = $("#minNote");
+    mn.classList.toggle("on", needMore() > 0);
+    $("#minTxt").textContent = `Minimum ${MIN_PLAYERS} players to start. Add ${needMore()} more.`;
+    $("#minCount").textContent = `${have}/${MIN_PLAYERS}`;
+    $("#minBar").style.transform = `scaleX(${have / MIN_PLAYERS})`;
+
     // queue
-    const q = state.queue, nextN = Math.min(4, q.length);
+    const q = state.queue, nf = pickUnits(4), head = nf || q.slice(0, Math.min(4, q.length)), rest = q.filter((id) => !head.includes(id));
     $("#queueCount").textContent = q.length ? `${q.length} waiting` : "";
     if (!q.length) {
-      $("#queueBody").innerHTML = `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">Nobody is waiting. Add names above to start the queue.</p>`;
+      $("#queueBody").innerHTML = `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">Nobody is waiting. Add at least ${MIN_PLAYERS} players above to start a game.</p>`;
     } else {
-      const nm = (k) => esc(P(q[k]).name);
-      const matchup = q.length >= 4 ? `${nm(0)} &amp; ${nm(1)} vs ${nm(2)} &amp; ${nm(3)}` : `Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start`;
+      const t4 = nf ? arrangeTeams(nf) : null, nm = (k) => esc(P(t4[k]).name);
+      const matchup = t4 ? `${nm(0)} &amp; ${nm(1)} vs ${nm(2)} &amp; ${nm(3)}` : `Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start`;
       $("#queueBody").innerHTML = `
         <div class="rounded-xl border-l-4 border-optic bg-optic/10 px-3 pb-1 pt-3">
           <div class="text-sm font-bold text-optic">Next game</div>
           <div class="mt-0.5 text-sm text-white/70">${matchup}</div>
-          <ul class="mt-1 divide-y divide-white/10">${q.slice(0, nextN).map((id, i) => queueRow(id, i)).join("")}</ul>
+          <ul class="mt-1 divide-y divide-white/10">${head.map((id, i) => queueRow(id, i)).join("")}</ul>
         </div>
-        ${q.length > 4 ? `<ul class="mt-2 divide-y divide-white/10 px-3">${q.slice(4).map((id, i) => queueRow(id, i + 4)).join("")}</ul>` : ""}`;
+        ${rest.length ? `<ul class="mt-2 divide-y divide-white/10 px-3">${rest.map((id, i) => queueRow(id, i + head.length)).join("")}</ul>` : ""}`;
     }
 
     // break
@@ -932,10 +1026,10 @@
       }).join("");
       const head = c.players
         ? `<span class="flex items-center gap-2 text-sm text-white/70"><span class="live h-2.5 w-2.5 rounded-full bg-optic"></span>In play <span class="num font-display text-2xl font-bold text-white" data-start="${c.startedAt}">${fmt(Date.now() - c.startedAt)}</span></span>`
-        : `<span class="text-sm text-white/55">${state.queue.length >= 4 ? "Ready for the next game" : `Waiting for ${4 - state.queue.length} more ${4 - state.queue.length === 1 ? "player" : "players"}`}</span>`;
+        : `<span class="text-sm text-white/55">${needMore() ? `Need ${needMore()} more ${needMore() === 1 ? "player" : "players"} (minimum ${MIN_PLAYERS})` : state.queue.length >= 4 ? "Ready for the next game" : `Waiting for ${4 - state.queue.length} more ${4 - state.queue.length === 1 ? "player" : "players"}`}</span>`;
       const btn = c.players
         ? `<button data-a="end" data-c="${c.id}" class="w-full rounded-xl bg-optic px-4 py-3 font-bold text-court-900 hover:bg-optic-dark"><i class="fa-solid fa-flag-checkered mr-2"></i>End game</button>`
-        : `<div class="flex gap-2"><button data-a="fill" data-c="${c.id}" ${state.queue.length < 4 ? "disabled" : ""} class="flex-1 rounded-xl bg-optic px-3 py-3 text-sm font-bold text-court-900 hover:bg-optic-dark disabled:cursor-not-allowed disabled:opacity-35"><i class="fa-solid fa-play mr-2 max-[420px]:hidden"></i>Start next game</button><button data-a="pick" data-c="${c.id}" ${state.queue.length < 4 ? "disabled" : ""} class="flex-1 rounded-xl border border-optic/50 px-3 py-3 text-sm font-bold text-optic hover:bg-optic hover:text-court-900 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-optic"><i class="fa-solid fa-user-check mr-2 max-[420px]:hidden"></i>Choose players</button></div>`;
+        : `<div class="flex gap-2"><button data-a="fill" data-c="${c.id}" ${!canStart() ? "disabled" : ""} class="flex-1 rounded-xl bg-optic px-3 py-3 text-sm font-bold text-court-900 hover:bg-optic-dark disabled:cursor-not-allowed disabled:opacity-35"><i class="fa-solid fa-play mr-2 max-[420px]:hidden"></i>Start next game</button><button data-a="pick" data-c="${c.id}" ${!canStart() ? "disabled" : ""} class="flex-1 rounded-xl border border-optic/50 px-3 py-3 text-sm font-bold text-optic hover:bg-optic hover:text-court-900 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-optic"><i class="fa-solid fa-user-check mr-2 max-[420px]:hidden"></i>Choose players</button></div>`;
       return `<article class="overflow-hidden rounded-2xl bg-court-800">
         <div class="flex items-center justify-between gap-3 px-4 pb-3 pt-4"><h3 class="font-display text-xl font-bold">${esc(c.name)}</h3>${head}</div>
         <div class="court">${COURT_SVG}${slots}</div>
@@ -992,6 +1086,16 @@
     document.body.appendChild(g);
     g.animate([{ opacity: 1 }, { opacity: 0 }], { duration: FADE_OUT, easing: "ease-out", fill: "forwards" }).onfinish = () => g.remove();
   }
+  // a queue row glides from its old spot to its new one; the pulled-up partner floats above the rest with a soft glow
+  function slideRow(el, prev, id) {
+    const r = el.getBoundingClientRect(), dx = prev.x - r.left, dy = prev.y - r.top;
+    const mover = pairFx.mover === id, glow = mover || pairFx.first === id;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && !glow) return;
+    if (mover) { el.style.position = "relative"; el.style.zIndex = "5"; }
+    const from = { transform: `translate(${dx}px, ${dy}px)` }, to = { transform: "translate(0, 0)" };
+    if (glow) { from.backgroundColor = "rgba(215,255,63,.22)"; to.backgroundColor = "rgba(215,255,63,0)"; from.borderRadius = to.borderRadius = "12px"; }
+    el.animate([from, to], { duration: mover ? 720 : 560, easing: "cubic-bezier(.22,1,.36,1)" }).onfinish = () => { el.style.position = ""; el.style.zIndex = ""; };
+  }
   function animateChanges(before) {
     if (motionOff()) return;
     const seen = new Set();
@@ -999,7 +1103,10 @@
     document.querySelectorAll(ANIM_SEL).forEach((el) => {
       const id = el.dataset.pid, prev = before.get(id);
       seen.add(id);
-      if (prev && prev.zone === el.dataset.zone) return; // stayed put: nothing to animate
+      if (prev && prev.zone === el.dataset.zone) {       // stayed in the same zone
+        if (pairFx && el.dataset.zone === "queue") slideRow(el, prev, id); // a new pair is being drawn together
+        return;                                           // otherwise nothing to animate
+      }
       if (prev) fadeOutGhost(prev);                       // moved elsewhere (queue <-> court <-> break)
       el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: FADE_IN, delay: Math.min(n++, 6) * 40, easing: "ease-out", fill: "backwards" });
     });
@@ -1009,6 +1116,7 @@
     const before = animReady && !motionOff() ? snapshotPositions() : null;
     renderNow();
     if (before) animateChanges(before);
+    pairFx = null;
   }
 
   // ---- Guided tour ----
@@ -1021,7 +1129,7 @@
     { sel: "#segPartner", title: "Rotating or fixed partner", body: "Rotating partner mixes teams so players are not paired with a recent teammate when another split is possible. Fixed partner keeps pairs together: the queue is read in twos (1 and 2 play 3 and 4), and winners and losers move around as the same pairs." },
     { sel: "#btnFillAll", title: "Auto-fill courts", body: "Switch this on and empty courts fill themselves from the queue, including right after a game ends. Leave it off and nothing is added automatically: you start each game yourself with Start next game or Choose players." },
     { sel: "#courts article", title: "Courts", body: "Each court shows who is playing on the left and right side, plus a running game timer. On an empty court, Start next game takes the next four in line, while Choose players lets you pick exactly who plays and which side. Tap the swap arrow beside a name to choose who replaces them. Tap End game when the match is over and pick the winning side." },
-    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. The highlighted Next game block shows the next four and who plays whom. Use the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
+    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. The highlighted Next game block shows the next four and who plays whom. Use the people icon to pair two players so they always play on the same team (optional), the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
     { sel: "#sec-log", title: "Finished games", body: "Every completed game is listed here with the winners marked by a trophy. Use Clear if you want to wipe the list without ending the session." },
     { sel: "#sec-leaderboard > div", title: "Leaderboard", body: "A live ranking of everyone who has played, updated after every game. Players are ordered by wins, and on equal wins the one with fewer games played ranks higher. A glowing dot means the player is on court right now, and the thin bar shows win rate." },
     { sel: '[data-a="finish"]', title: "Complete Open Play", body: "When the session is over, this shows the final ranking by wins (fewer games played breaks ties) and lets you save the results as a CSV or as an image for Instagram and Facebook (Story 9:16 or Post 1:1). Then the players, courts and history are cleared for the next session." },
@@ -1189,10 +1297,11 @@
     else if (a === "partner") { state.fixedPartner = b.dataset.v === "fixed"; save(); render(); toast(state.fixedPartner ? "Fixed partners" : "Rotating partners"); }
     else if (a === "share") openShare();
     else if (a === "finish") finishModal();
+    else if (a === "pair") pairAction(id);
     else if (a === "break") confirmBreak(id);
     else if (a === "back") confirmRejoin(id);
     else if (a === "del") confirmRemove(id);
-    else if (a === "fill") { fillCourt(c); save(); render(); }
+    else if (a === "fill") { if (!fillCourt(c)) toast(`Need at least ${MIN_PLAYERS} players to start a game`); else { save(); render(); } }
     else if (a === "end") endGameModal(c);
     else if (a === "sub") swapPicker(c, id);
     else if (a === "pick") pickModal(c);
