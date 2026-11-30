@@ -807,7 +807,7 @@
       ${live ? `<p class="mt-3 rounded-lg bg-optic/10 px-3 py-2 text-sm text-optic">${live} ${live === 1 ? "game is" : "games are"} still in play and will end without a result.</p>` : ""}
       <div class="mt-5 flex gap-2">
         <button id="mKeep" class="flex-1 rounded-xl bg-white/5 px-3 py-2.5 text-sm hover:bg-white/10">Keep playing</button>
-        <button id="mFinish" class="flex-1 rounded-xl bg-optic px-3 py-2.5 font-bold text-court-900 hover:bg-optic-dark">Complete and rank</button>
+        <button id="mFinish" class="flex-1 rounded-xl bg-optic px-3 py-2.5 font-bold text-court-900 hover:bg-optic-dark">Complete</button>
       </div>`);
     $("#mKeep").onclick = closeModal;
     $("#mFinish").onclick = () => {
