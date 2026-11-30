@@ -277,12 +277,27 @@ function render(d) {
   if (!queue.length) queueHtml = `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">${finished ? "This open play has finished." : "Nobody is waiting right now."}</p>`;
   else {
     const nextN = Math.min(4, queue.length);
-    const matchup = queue.length >= 4 ? `${esc(queue[0].name)} &amp; ${esc(queue[1].name)} vs ${esc(queue[2].name)} &amp; ${esc(queue[3].name)}` : `Need ${4 - queue.length} more ${4 - queue.length === 1 ? "player" : "players"} to start`;
-    queueHtml = `<div class="rounded-xl border-l-4 border-optic bg-optic/10 px-3 pb-1 pt-3">
-        <div class="text-sm font-bold text-optic">Next game</div>
-        <div class="mt-0.5 text-sm text-white/70">${matchup}</div>
-        <ul class="mt-1 divide-y divide-white/10">${queue.slice(0, nextN).map(queueRow).join("")}</ul></div>
-      ${queue.length > 4 ? `<ul class="mt-2 divide-y divide-white/10 px-3">${queue.slice(4).map((q, i) => queueRow(q, i + 4)).join("")}</ul>` : ""}`;
+    // real matchups published by the host; older snapshots fall back to the line order
+    let ups = list(d.next).filter((u) => u && Array.isArray(u.teams) && u.teams.length === 2);
+    if (!ups.length && queue.length >= 4) ups = [{ g: 1, teams: [[queue[0].name, queue[1].name], [queue[2].name, queue[3].name]] }];
+    const g1 = ups[0];
+    const teamTxt = (t) => list(t).map(esc).join(" &amp; ");
+    const teamCard = (t, label) => `<div class="min-w-0 rounded-xl border border-optic/25 bg-court-700 px-3 py-2.5"><div class="text-[10px] font-bold uppercase tracking-widest text-optic">${label}</div>${list(t).map((n) => `<div class="mt-1 truncate text-sm font-semibold leading-snug">${esc(n)}</div>`).join("")}</div>`;
+    const matchup = g1
+      ? `<div class="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">${teamCard(g1.teams[0], "Team A")}<span class="num flex h-8 w-8 items-center justify-center rounded-full bg-optic font-display text-[11px] font-extrabold text-court-900">VS</span>${teamCard(g1.teams[1], "Team B")}</div>`
+      : `<div class="mt-3 rounded-xl border border-dashed border-optic/30 px-3 py-3 text-sm text-white/70">Need ${4 - queue.length} more ${4 - queue.length === 1 ? "player" : "players"} to start</div>`;
+    const later = ups.slice(1).map((u) => `<li class="flex items-center gap-3 rounded-xl bg-court-700 px-3 py-2.5 text-sm"><span class="num shrink-0 rounded-full bg-optic/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-optic">Game ${esc(u.g)}</span><span class="min-w-0 truncate">${teamTxt(u.teams[0])} <span class="text-white/40">vs</span> ${teamTxt(u.teams[1])}</span></li>`).join("");
+    queueHtml = `<div class="overflow-hidden rounded-2xl border border-optic/30 bg-optic/10">
+        <div class="px-3.5 pb-3 pt-3.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 font-display text-base font-bold text-optic"><i class="fa-solid fa-bolt"></i>Next game</div>
+            <span class="rounded-full bg-optic px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-court-900">Up next</span>
+          </div>
+          ${matchup}
+        </div>
+        <ul class="divide-y divide-white/10 border-t border-optic/20 bg-court-800/60 px-3.5">${queue.slice(0, nextN).map(queueRow).join("")}</ul></div>
+      ${later ? `<div class="mt-4"><div class="px-1 text-xs font-bold uppercase tracking-widest text-white/45">Then</div><ul class="mt-2 space-y-1.5">${later}</ul><p class="mt-2 px-1 text-xs text-white/40">Later games can change after results.</p></div>` : ""}
+      ${queue.length > 4 ? `<ul class="mt-3 divide-y divide-white/10 px-1">${queue.slice(4).map((q, i) => queueRow(q, i + 4)).join("")}</ul>` : ""}`;
   }
 
   const courtsHtml = courts.map((c) => {

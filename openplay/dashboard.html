@@ -54,7 +54,25 @@ tailwind.config = {
   .num { font-variant-numeric: tabular-nums; }
   @keyframes pop { from { transform: scale(.94); opacity: 0; } to { transform: none; opacity: 1; } }
   @keyframes live { 0% { box-shadow: 0 0 0 0 rgba(215,255,63,.55); } 100% { box-shadow: 0 0 0 9px rgba(215,255,63,0); } }
-  .pop { animation: pop .22s ease-out; }
+  .pop { animation: popIn .34s cubic-bezier(.22, 1, .36, 1) both; }
+  @keyframes popIn { from { transform: translate3d(0, 18px, 0) scale(.94); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes popOut { from { transform: none; opacity: 1; } to { transform: translate3d(0, 10px, 0) scale(.96); opacity: 0; } }
+  @keyframes mFade { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes mFadeOut { from { opacity: 1; } to { opacity: 0; } }
+  /* modal backdrop fades and blurs in; on close a ghost copy plays the exit so the real modal can hide instantly */
+  #modal:not(.hidden) { animation: mFade .22s ease-out both; backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); }
+  .modal-ghost { position: fixed; inset: 0; z-index: 50; pointer-events: none; backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); animation: mFadeOut .2s ease-in forwards; }
+  .modal-ghost .pop { animation: popOut .2s ease-in forwards; }
+  /* confirm dialog: icon bounces in, text and buttons rise one after another */
+  .cf-icon { animation: cfIcon .5s cubic-bezier(.34, 1.56, .64, 1) .08s both; }
+  .cf-icon.danger { animation: cfIcon .5s cubic-bezier(.34, 1.56, .64, 1) .08s both, cfShake .5s ease-in-out .5s 1; }
+  .cf-text { animation: cfRise .4s cubic-bezier(.22, 1, .36, 1) .12s both; }
+  .cf-btns { animation: cfRise .4s cubic-bezier(.22, 1, .36, 1) .2s both; }
+  .cf-btns button { transition: background-color .15s, transform .12s; }
+  .cf-btns button:active { transform: scale(.96); }
+  @keyframes cfIcon { from { transform: scale(.3) rotate(-25deg); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes cfRise { from { transform: translate3d(0, 8px, 0); opacity: 0; } to { transform: none; opacity: 1; } }
+  @keyframes cfShake { 0%, 100% { transform: none; } 20% { transform: rotate(-9deg); } 40% { transform: rotate(8deg); } 60% { transform: rotate(-5deg); } 80% { transform: rotate(3deg); } }
   .live { animation: live 1.6s ease-out infinite; }
 
   /* The court: real proportions (20 x 44 ft), net in the middle, kitchens either side */
@@ -127,7 +145,7 @@ tailwind.config = {
   :focus-visible { outline: 2px solid var(--optic); outline-offset: 2px; }
   input::placeholder { color: rgb(var(--fg) / .38); }
   ::-webkit-scrollbar { width: 8px; } ::-webkit-scrollbar-thumb { background: rgb(var(--fg) / .28); border-radius: 8px; }
-  @media (prefers-reduced-motion: reduce) { .pop, .live { animation: none !important; } .seg::before, .seg button { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .pop, .live, #modal, .modal-ghost, .cf-icon, .cf-text, .cf-btns { animation: none !important; } .seg::before, .seg button { transition: none; } }
 </style>
     </head>
     <body id="top" class="font-body text-white min-h-screen antialiased">

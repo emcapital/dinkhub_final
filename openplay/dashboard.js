@@ -68,8 +68,9 @@
   function unlinkPlayer(id) { const t = state.pairs[id]; if (t) delete state.pairs[t]; delete state.pairs[id]; }
   // Picks the first n players from the queue in line order. A linked pair that is waiting together counts as one unit
   // (both come on together); a pair that doesn't fit the remaining spots waits and the next units fill in.
-  function pickUnits(n) {
-    const q = state.queue, seen = new Set(), units = [];
+  function pickUnits(n) { return pickUnitsFrom(state.queue, n); }
+  function pickUnitsFrom(q, n) {
+    const seen = new Set(), units = [];
     q.forEach((id) => {
       if (seen.has(id)) return;
       const t = partnerOf(id);
@@ -99,9 +100,13 @@
     const k = Math.min(ix < 0 ? 99 : ix, iy < 0 ? 99 : iy);
     return k === 99 ? 0 : PAIR_COST[k] || 10;
   }
+  // Exactly 8 players: winners stay on court as a team and face the next two in line as a team; the losers go back
+  // together, so the following game is the losing pair against the pair that was waiting (teams are never split).
+  const EIGHT = 8;
+  const eightStyle = () => playerCount() === EIGHT;
   // takes four ids, returns them ordered [A1, A2, B1, B2] with the least repeated partnerships
   function arrangeTeams(ids) {
-    if (state.fixedPartner && !ids.some(partnerOf)) return ids.slice(); // fixed pairs: keep them as they sit in the queue
+    if ((state.fixedPartner || eightStyle()) && !ids.some(partnerOf)) return ids.slice(); // fixed pairs / 8 players: keep them as they sit in the queue
     const [a, b, c, d] = ids;
     const options = [[a, b, c, d], [a, c, b, d], [a, d, b, c]]; // first option = queue order wins ties
     let best = options[0], bestCost = Infinity;
@@ -113,6 +118,34 @@
       const p = P(me); if (!p) return;
       p.recent = [other, ...(p.recent || []).filter((id) => id !== other)].slice(0, RECENT_KEEP);
     });
+  }
+
+  // ---- Who plays next, and with whom ----
+  // Game 1 is exactly what "Start next game" will put on court. Games after it are projections from the current line
+  // (results and auto-fill can still change them). Each game: { g, teams: [[id, id], [id, id]] }.
+  function upcomingGames(max) {
+    let q = state.queue.slice(); const out = [];
+    while (out.length < max) {
+      const four = pickUnitsFrom(q, 4); if (!four) break;
+      const t = arrangeTeams(four);
+      out.push({ g: out.length + 1, teams: [[t[0], t[1]], [t[2], t[3]]] });
+      q = q.filter((i) => !four.includes(i));
+    }
+    return out;
+  }
+  let nextInfo = {}; // player id -> { g, partner, opp: [ids] } for the games coming up (set on every render)
+  const nameOf = (id) => (P(id) ? esc(P(id).name) : "?");
+  const teamTxt = (t) => t.map(nameOf).join(" &amp; ");
+  // one short line saying where a player is and who their partner is
+  function whereIs(id) {
+    const p = P(id); if (!p) return "";
+    if (p.status === "playing") {
+      const c = state.courts.find((x) => x.players && x.players.includes(id)); if (!c) return "";
+      return `On ${esc(c.name)} · partner ${nameOf(c.players[c.players.indexOf(id) ^ 1])}`;
+    }
+    if (p.status === "break") return "On break";
+    const gi = nextInfo[id];
+    return gi ? `${gi.g === 1 ? "Up next" : "Game " + gi.g} · partner ${nameOf(gi.partner)}` : `Waiting · #${state.queue.indexOf(id) + 1} in line`;
   }
 
   // ---- Actions ----
@@ -193,7 +226,7 @@
     if (winner) (winner === "A" ? A : B).forEach((i) => (P(i).wins = (P(i).wins || 0) + 1));
     // remember who just played together so they are not paired again right away
     rememberPartners(a1, a2); rememberPartners(b1, b2);
-    const stay = state.winnersStay && winner ? (winner === "A" ? A : B) : [];
+    const stay = (state.winnersStay || eightStyle()) && winner ? (winner === "A" ? A : B) : [];
     const go = [...A, ...B].filter((i) => !stay.includes(i));
     const nx = stay.length && state.autoFill ? pickUnits(2) : null;
     if (nx) {
@@ -223,9 +256,21 @@
 
   // ---- Modals ----
   let modalLocked = false;
-  function openModal(html, locked, wide) { modalLocked = !!locked; const mb = $("#modalBody"); mb.style.maxWidth = wide ? (typeof wide === "string" ? wide : "42rem") : ""; mb.scrollTop = 0; mb.style.overflowY = ""; mb.innerHTML = html; $("#modal").classList.remove("hidden"); $("#modal").classList.add("flex"); }
+  function openModal(html, locked, wide) {
+    modalLocked = !!locked; const m = $("#modal"), mb = $("#modalBody"), wasOpen = !m.classList.contains("hidden");
+    mb.style.maxWidth = wide ? (typeof wide === "string" ? wide : "42rem") : ""; mb.scrollTop = 0; mb.style.overflowY = ""; mb.innerHTML = html;
+    m.classList.remove("hidden"); m.classList.add("flex");
+    if (wasOpen) { mb.classList.remove("pop"); void mb.offsetWidth; mb.classList.add("pop"); } // swapping content inside an open modal replays the entrance
+  }
   function closeModal() {
-    modalLocked = false; $("#modal").classList.add("hidden"); $("#modal").classList.remove("flex");
+    const m = $("#modal");
+    if (!m.classList.contains("hidden") && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      // the real modal hides at once (other code checks for that); a ghost copy plays the exit animation
+      const g = m.cloneNode(true); g.removeAttribute("id"); g.removeAttribute("role"); g.removeAttribute("aria-modal"); g.classList.remove("hidden"); g.classList.add("flex", "modal-ghost");
+      g.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id")); g.querySelectorAll("button, input, select, textarea, a").forEach((n) => { n.tabIndex = -1; n.disabled = true; });
+      document.body.appendChild(g); setTimeout(() => g.remove(), 240);
+    }
+    modalLocked = false; m.classList.add("hidden"); m.classList.remove("flex");
     if (!state.setupDone) setTimeout(courtsSetupModal, 0); // a new session always starts by asking for the courts
   }
   $("#modal").addEventListener("click", (e) => { if (e.target.id === "modal" && !modalLocked) closeModal(); });
@@ -286,11 +331,11 @@
   function confirmModal({ title, body, label, icon, danger, onYes }) {
     openModal(`
       <div class="flex items-start gap-3">
-        <span class="flex h-11 w-11 shrink-0 items-center justify-center rounded-full ${danger ? "bg-red-500/15 text-red-300" : "bg-optic/15 text-optic"}"><i class="fa-solid ${icon}"></i></span>
-        <div class="min-w-0"><h3 class="font-display text-xl font-bold leading-snug">${title}</h3>
+        <span class="cf-icon${danger ? " danger" : ""} flex h-11 w-11 shrink-0 items-center justify-center rounded-full ${danger ? "bg-red-500/15 text-red-300" : "bg-optic/15 text-optic"}"><i class="fa-solid ${icon}"></i></span>
+        <div class="cf-text min-w-0"><h3 class="font-display text-xl font-bold leading-snug">${title}</h3>
           <p class="mt-1 text-sm text-white/60">${body}</p></div>
       </div>
-      <div class="mt-6 flex gap-2">
+      <div class="cf-btns mt-6 flex gap-2">
         <button id="cfNo" class="flex-1 rounded-xl bg-white/5 px-3 py-2.5 text-sm font-semibold hover:bg-white/10">Cancel</button>
         <button id="cfYes" class="flex-1 rounded-xl px-3 py-2.5 font-bold ${danger ? "bg-red-500 text-white hover:bg-red-400" : "bg-optic text-court-900 hover:bg-optic-dark"}">${label}</button>
       </div>`);
@@ -386,7 +431,7 @@
       <div class="text-sm text-white/60">${side}</div><div class="mt-1 font-display text-lg font-bold leading-snug">${x}<br>${y}</div></button>`;
     openModal(`
       <h3 class="font-display text-2xl font-bold">${esc(c.name)}: who won?</h3>
-      <p class="mt-1 text-sm text-white/60">${state.winnersStay ? (state.autoFill ? (state.fixedPartner ? "Winners stay on court together and face the next two players in line. Losers go to the back of the queue." : "Winners stay on court, split up, and each pairs with one of the next two players in line. Losers go to the back of the queue.") : "Winners move to the front of the queue and losers go to the back. The court stays empty until you start the next game.") : "Winners go to the back of the queue first, then the losers right behind them."}${state.autoFill ? " The next four in line start automatically." : ""}</p>
+      <p class="mt-1 text-sm text-white/60">${eightStyle() ? (state.autoFill ? "8 players: winners stay on court as a team and face the next two in line. Losers go to the back together and play the waiting pair next." : "8 players: winners move to the front of the queue as a team and losers go to the back together. The court stays empty until you start the next game.") : state.winnersStay ? (state.autoFill ? (state.fixedPartner ? "Winners stay on court together and face the next two players in line. Losers go to the back of the queue." : "Winners stay on court, split up, and each pairs with one of the next two players in line. Losers go to the back of the queue.") : "Winners move to the front of the queue and losers go to the back. The court stays empty until you start the next game.") : "Winners go to the back of the queue first, then the losers right behind them."}${state.autoFill ? " The next four in line start automatically." : ""}</p>
       <div class="mt-5 grid grid-cols-2 gap-3">${team("A", "Left side", a1, a2)}${team("B", "Right side", b1, b2)}</div>
       <div class="mt-3 flex gap-2">
         <button data-win="" class="flex-1 rounded-xl bg-white/5 px-3 py-2.5 text-sm hover:bg-white/10">End without a winner</button>
@@ -423,16 +468,22 @@
     const so = $("#btnSignOut");
     if (so) so.onclick = () => { so.disabled = true; window.DinkShare.signOut().catch(() => { so.disabled = false; toast("Couldn't sign out, try again"); }); };
     $("#btnReset").onclick = () => {
-      if (!confirm("Clear all players, courts and history?")) return;
-      stopShare(true);
-      state.players = {}; state.queue = []; state.pairs = {}; state.log = []; state.courts.forEach((c) => { c.players = null; c.startedAt = null; });
-      state.setupDone = false; save(); render(); closeModal();
+      confirmModal({
+        title: "Reset session and clear all players?",
+        body: "This removes every player and finished game, and empties all courts. This can't be undone.",
+        label: "Reset session", icon: "fa-triangle-exclamation", danger: true,
+        onYes: () => {
+          stopShare(true);
+          state.players = {}; state.queue = []; state.pairs = {}; state.log = []; state.courts.forEach((c) => { c.players = null; c.startedAt = null; });
+          state.setupDone = false; save(); render();
+        },
+      });
     };
   }
 
   // Ranking: most wins first; on equal wins the player with fewer games ranks higher. Equal on both share a rank, and the next rank follows on directly (1, 2, 2, 3).
   function buildRanking(list) {
-    const sorted = list.filter((p) => p.games > 0).map((p) => ({ name: p.name, wins: p.wins || 0, games: p.games, status: p.status }))
+    const sorted = list.filter((p) => p.games > 0).map((p) => ({ id: p.id, name: p.name, wins: p.wins || 0, games: p.games, status: p.status }))
       .sort((x, y) => y.wins - x.wins || x.games - y.games || x.name.localeCompare(y.name));
     sorted.forEach((r, i) => { const p = sorted[i - 1]; r.rank = !p ? 1 : r.wins === p.wins && r.games === p.games ? p.rank : p.rank + 1; });
     return sorted;
@@ -832,6 +883,7 @@
       stats: { players: all.length, waiting: state.queue.length, onCourt: playing, free: state.courts.filter((c) => !c.players).length },
       courts: state.courts.map((c) => ({ name: c.name, startedAt: c.startedAt || null, players: c.players ? c.players.map((i) => (P(i) ? P(i).name : "?")) : null })),
       queue: state.queue.filter((i) => P(i)).map((i) => ({ name: P(i).name, wins: P(i).wins || 0, games: P(i).games, queuedAt: P(i).queuedAt })),
+      next: upcomingGames(3).map((u) => ({ g: u.g, teams: u.teams.map((t) => t.map((i) => (P(i) ? P(i).name : "?"))) })),
       breaks: all.filter((p) => p.status === "break").map((p) => p.name),
       log: state.log.map(logRow),
       ranking: buildRanking(all).map((r) => ({ rank: r.rank, name: r.name, wins: r.wins, games: r.games, playing: r.status === "playing" })),
@@ -946,11 +998,14 @@
     <line x1="220" y1="6" x2="220" y2="214" stroke="#fff" stroke-opacity=".9" stroke-width="4" stroke-dasharray="3 3"/>
   </svg>`;
 
+  function pairChip(id, pt) {
+    return pt ? `<div class="truncate text-xs text-optic"><i class="fa-solid fa-link mr-1"></i>Paired with ${nameOf(pt)}</div>` : "";
+  }
   function queueRow(id, i) {
     const p = P(id), pt = partnerOf(id);
     return `<li data-pid="${id}" data-zone="queue" class="flex items-center gap-2 py-2 sm:gap-3">
       <span class="num w-5 shrink-0 text-center text-sm font-semibold text-white/45">${i + 1}</span>
-      <div class="min-w-0 flex-1"><div class="truncate font-semibold">${esc(p.name)}${pt ? ` <span class="text-xs font-normal text-optic"><i class="fa-solid fa-link"></i> ${esc(P(pt).name)}</span>` : ""}</div>
+      <div class="min-w-0 flex-1"><div class="truncate font-semibold">${esc(p.name)}</div>${pairChip(id, pt)}
         <div class="num truncate whitespace-nowrap text-[9px] leading-tight text-white/50 min-[400px]:text-[10px] sm:text-xs">${p.wins || 0} ${(p.wins || 0) === 1 ? "win" : "wins"}, ${p.games} played, waiting <span data-since="${p.queuedAt}">${fmt(Date.now() - p.queuedAt)}</span></div></div>
       <div class="flex shrink-0 items-center gap-1.5">
         <button data-a="pair" data-id="${id}" title="${pt ? `Paired with ${esc(P(pt).name)} (tap to unpair)` : "Pair with a partner (optional)"}" aria-label="${pt ? `Unpair ${esc(p.name)}` : `Pair ${esc(p.name)} with a partner`}" aria-pressed="${!!pt}" class="inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10 ${pt ? "border-optic/60 bg-optic/15 text-optic hover:bg-optic/25" : "border-white/15 text-white/70 hover:border-white/40 hover:bg-white/10 hover:text-white"}"><i class="fa-solid ${pt ? "fa-link" : "fa-user-group"}"></i></button>
@@ -992,20 +1047,32 @@
     $("#minBar").style.transform = `scaleX(${have / MIN_PLAYERS})`;
 
     // queue
+    const ups = upcomingGames(3); nextInfo = {};
+    ups.forEach((u) => u.teams.forEach((t, ti) => t.forEach((id, k) => (nextInfo[id] = { g: u.g, partner: t[1 - k], opp: u.teams[1 - ti] }))));
     const q = state.queue, nf = pickUnits(4), head = nf || q.slice(0, Math.min(4, q.length)), rest = q.filter((id) => !head.includes(id));
     $("#queueCount").textContent = q.length ? `${q.length} waiting` : "";
     if (!q.length) {
       $("#queueBody").innerHTML = `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">Nobody is waiting. Add at least ${MIN_PLAYERS} players above to start a game.</p>`;
     } else {
-      const t4 = nf ? arrangeTeams(nf) : null, nm = (k) => esc(P(t4[k]).name);
-      const matchup = t4 ? `${nm(0)} &amp; ${nm(1)} vs ${nm(2)} &amp; ${nm(3)}` : `Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start`;
+      const g1 = ups[0];
+      const teamCard = (t, label) => `<div class="min-w-0 rounded-xl border border-optic/25 bg-court-700 px-3 py-2.5"><div class="text-[10px] font-bold uppercase tracking-widest text-optic">${label}</div>${t.map((id) => `<div class="mt-1 truncate text-sm font-semibold leading-snug">${nameOf(id)}</div>`).join("")}</div>`;
+      const matchup = g1
+        ? `<div class="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">${teamCard(g1.teams[0], "Team A")}<span class="num flex h-8 w-8 items-center justify-center rounded-full bg-optic font-display text-[11px] font-extrabold text-court-900">VS</span>${teamCard(g1.teams[1], "Team B")}</div>`
+        : `<div class="mt-3 rounded-xl border border-dashed border-optic/30 px-3 py-3 text-sm text-white/70">Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start</div>`;
+      const later = ups.slice(1).map((u) => `<li class="flex items-center gap-3 rounded-xl bg-court-700 px-3 py-2.5 text-sm"><span class="num shrink-0 rounded-full bg-optic/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-optic">Game ${u.g}</span><span class="min-w-0 truncate">${teamTxt(u.teams[0])} <span class="text-white/40">vs</span> ${teamTxt(u.teams[1])}</span></li>`).join("");
       $("#queueBody").innerHTML = `
-        <div class="rounded-xl border-l-4 border-optic bg-optic/10 px-3 pb-1 pt-3">
-          <div class="text-sm font-bold text-optic">Next game</div>
-          <div class="mt-0.5 text-sm text-white/70">${matchup}</div>
-          <ul class="mt-1 divide-y divide-white/10">${head.map((id, i) => queueRow(id, i)).join("")}</ul>
+        <div class="overflow-hidden rounded-2xl border border-optic/30 bg-optic/10">
+          <div class="px-3.5 pb-3 pt-3.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 font-display text-base font-bold text-optic"><i class="fa-solid fa-bolt"></i>Next game</div>
+              <span class="rounded-full bg-optic px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-court-900">Up next</span>
+            </div>
+            ${matchup}
+          </div>
+          <ul class="divide-y divide-white/10 border-t border-optic/20 bg-court-800/60 px-3.5">${head.map((id, i) => queueRow(id, i)).join("")}</ul>
         </div>
-        ${rest.length ? `<ul class="mt-2 divide-y divide-white/10 px-3">${rest.map((id, i) => queueRow(id, i + head.length)).join("")}</ul>` : ""}`;
+        ${later ? `<div class="mt-4"><div class="px-1 text-xs font-bold uppercase tracking-widest text-white/45">Then</div><ul class="mt-2 space-y-1.5">${later}</ul><p class="mt-2 px-1 text-xs text-white/40">Later games can change after results.</p></div>` : ""}
+        ${rest.length ? `<ul class="mt-3 divide-y divide-white/10 px-1">${rest.map((id, i) => queueRow(id, i + head.length)).join("")}</ul>` : ""}`;
     }
 
     // break
@@ -1056,6 +1123,7 @@
           <span class="min-w-0 flex-1 truncate font-semibold">${esc(r.name)}${r.status === "playing" ? ` <span class="live ml-1 inline-block h-2 w-2 rounded-full align-middle ${top ? "bg-court-900" : "bg-optic"}" title="On court now"></span>` : ""}</span>
           <span class="num shrink-0 text-right text-xs leading-tight"><b class="text-sm">${r.wins} ${r.wins === 1 ? "win" : "wins"}</b><br><span class="${top ? "text-court-900/70" : "text-white/55"}">${r.games} played</span></span>
         </div>
+        <div class="mt-1.5 truncate pl-[2.375rem] text-xs ${top ? "text-court-900/70" : "text-white/55"}">${whereIs(r.id)}</div>
         <div class="mt-2 h-1 overflow-hidden rounded-full ${top ? "bg-court-900/20" : "bg-white/10"}" title="${pct}% win rate"><div class="h-full rounded-full ${top ? "bg-court-900" : "bg-optic"}" style="width:${pct}%"></div></div></li>`;
     };
     $("#lbBody").innerHTML = rk.length
@@ -1129,7 +1197,7 @@
     { sel: "#segPartner", title: "Rotating or fixed partner", body: "Rotating partner mixes teams so players are not paired with a recent teammate when another split is possible. Fixed partner keeps pairs together: the queue is read in twos (1 and 2 play 3 and 4), and winners and losers move around as the same pairs." },
     { sel: "#btnFillAll", title: "Auto-fill courts", body: "Switch this on and empty courts fill themselves from the queue, including right after a game ends. Leave it off and nothing is added automatically: you start each game yourself with Start next game or Choose players." },
     { sel: "#courts article", title: "Courts", body: "Each court shows who is playing on the left and right side, plus a running game timer. On an empty court, Start next game takes the next four in line, while Choose players lets you pick exactly who plays and which side. Tap the swap arrow beside a name to choose who replaces them. Tap End game when the match is over and pick the winning side." },
-    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. The highlighted Next game block shows the next four and who plays whom. Use the people icon to pair two players so they always play on the same team (optional), the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
+    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. The highlighted Next game block shows the next four, who is paired with whom and who they play, with the games after it listed below. Each waiting player also shows their partner. Use the people icon to pair two players so they always play on the same team (optional), the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
     { sel: "#sec-log", title: "Finished games", body: "Every completed game is listed here with the winners marked by a trophy. Use Clear if you want to wipe the list without ending the session." },
     { sel: "#sec-leaderboard > div", title: "Leaderboard", body: "A live ranking of everyone who has played, updated after every game. Players are ordered by wins, and on equal wins the one with fewer games played ranks higher. A glowing dot means the player is on court right now, and the thin bar shows win rate." },
     { sel: '[data-a="finish"]', title: "Complete Open Play", body: "When the session is over, this shows the final ranking by wins (fewer games played breaks ties) and lets you save the results as a CSV or as an image for Instagram and Facebook (Story 9:16 or Post 1:1). Then the players, courts and history are cleared for the next session." },
