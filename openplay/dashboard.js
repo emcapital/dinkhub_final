@@ -360,40 +360,181 @@
   function pickModal(c) {
     if (c.players || !canStart()) { if (needMore()) toast(`Need at least ${MIN_PLAYERS} players to start a game`); return; }
     const sel = [];
+    const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
     openModal(`
       <h3 class="font-display text-2xl font-bold">${esc(c.name)}: choose players</h3>
-      <p class="mt-1 text-sm text-white/60">Tap four players. The first two form the left side, the next two the right side. Tap again to unselect.</p>
-      <div id="pkSummary" class="mt-4 grid grid-cols-2 gap-2 text-sm"></div>
-      <ul id="pkList" class="mt-3 max-h-[38vh] space-y-2 overflow-y-auto pr-1"></ul>
-      <div class="mt-4 flex gap-2">
+      <p class="mt-1 text-sm text-white/60">Tap four players. The first two take the left side, the next two the right. Tap a selected player to remove them.</p>
+      <div class="pk-sides mt-4">
+        <div class="pk-side" data-s="L" id="pkSideL"><i class="pk-dot"></i>Left side<b id="pkCntL" class="num">0/2</b></div>
+        <div class="pk-side" data-s="R" id="pkSideR"><b id="pkCntR" class="num">0/2</b>Right side<i class="pk-dot"></i></div>
+      </div>
+      <div id="pkCourt" class="pk-court pk-court-in mt-2" aria-hidden="true">
+        <i class="pk-lines"></i><i class="pk-net"></i><i class="pk-ball"></i>
+        ${[0, 1, 2, 3].map((i) => `<div class="pk-slot" data-slot="${i}" data-s="${i < 2 ? "L" : "R"}"><span>Open</span><span class="pk-chip"></span></div>`).join("")}
+      </div>
+      <div id="pkErr" class="pk-err" role="alert"><div><p id="pkErrIn" class="pk-err-in"><i class="fa-solid fa-circle-exclamation"></i><span id="pkErrTxt"></span></p></div></div>
+      <ul id="pkList" class="pk-list -mx-2 mt-3 grid content-start gap-1.5 px-2 py-1" style="--cols:${state.queue.length > 15 ? 4 : state.queue.length > 6 ? 3 : 2}"></ul>
+      <div class="mt-3 flex gap-2">
         <button id="pkCancel" class="flex-1 rounded-xl bg-white/5 px-3 py-2.5 text-sm hover:bg-white/10">Cancel</button>
-        <button id="pkGo" class="flex-1 rounded-xl bg-optic px-3 py-2.5 font-bold text-court-900 hover:bg-optic-dark disabled:cursor-not-allowed disabled:opacity-35">Start game</button>
-      </div>`);
-    const side = (a) => (a.length ? a.map((i) => esc(P(i).name)).join(" &amp; ") : "—");
-    const draw = () => {
-      const list = $("#pkList"), st = list.scrollTop;
-      list.innerHTML = state.queue.map((id, i) => {
-        const k = sel.indexOf(id), on = k >= 0;
-        return `<li><button data-pk="${id}" aria-pressed="${on}" class="flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors ${on ? "border-optic bg-optic/10" : "border-white/10 bg-court-700 hover:border-white/30"}">
-          <span class="num flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${on ? "bg-optic text-court-900" : "bg-white/10 text-white/60"}">${on ? (k < 2 ? "L" : "R") + ((k % 2) + 1) : i + 1}</span>
-          <span class="min-w-0 flex-1 truncate font-semibold">${esc(P(id).name)}</span>
-          <span class="num shrink-0 text-xs text-white/50">${P(id).wins || 0} W · ${P(id).games} G</span></button></li>`;
-      }).join("");
-      list.scrollTop = st;
-      $("#pkSummary").innerHTML = [["Left side", sel.slice(0, 2)], ["Right side", sel.slice(2, 4)]].map(([t, a]) =>
-        `<div class="rounded-xl bg-court-900 p-3"><div class="text-xs text-white/50">${t}</div><div class="mt-0.5 truncate font-semibold">${side(a)}</div></div>`).join("");
-      $("#pkGo").disabled = sel.length !== 4;
-      $("#pkGo").textContent = sel.length === 4 ? "Start game" : `Pick ${4 - sel.length} more`;
+        <button id="pkGo" class="pk-go flex-[2] rounded-xl px-3 py-2.5" aria-disabled="true"><i class="pk-fill"></i><span id="pkGoTxt"></span></button>
+      </div>`, false, "60rem");
+
+    const list = $("#pkList"), court = $("#pkCourt"), go = $("#pkGo");
+    const slots = [...court.querySelectorAll(".pk-slot")];
+    const slotIds = [null, null, null, null];
+    let prev = [], pending = 0;
+
+    // effects -------------------------------------------------------------
+    const shake = (el, bad) => {
+      if (!el) return;
+      el.classList.remove("pk-shake"); void el.offsetWidth; el.classList.add("pk-shake"); if (bad) el.classList.add("pk-bad");
+      const done = (ev) => { if (ev.animationName !== "pkShake") return; el.classList.remove("pk-shake", "pk-bad"); el.removeEventListener("animationend", done); };
+      el.addEventListener("animationend", done);
     };
-    $("#pkList").addEventListener("click", (e) => {
+    const showErr = (msg, tiles) => {
+      const e = $("#pkErr");
+      if (!msg) { e.classList.remove("on"); return; }
+      $("#pkErrTxt").textContent = msg; e.classList.add("on");
+      shake($("#pkErrIn")); (tiles || []).forEach((id) => shake(list.querySelector(`[data-pk="${id}"]`), true));
+      try { navigator.vibrate && navigator.vibrate([28, 36, 28]); } catch (_) {}
+    };
+    const checkReady = () => court.classList.toggle("ready", sel.length === 4 && pending === 0);
+    const land = (i, id) => {
+      const slot = slots[i], chip = slot.querySelector(".pk-chip");
+      if (slotIds[i] !== id) return;
+      slot.dataset.on = "1"; chip.classList.remove("pk-land"); void chip.offsetWidth; if (!reduce) chip.classList.add("pk-land");
+    };
+    const fly = (id, i) => {
+      const tile = list.querySelector(`[data-pk="${id}"]`), slot = slots[i], av = slot.querySelector(".pk-av");
+      if (!tile || !av || slotIds[i] !== id) { pending--; checkReady(); return; }
+      const a = tile.firstElementChild.getBoundingClientRect(), b = av.getBoundingClientRect();
+      const g = document.createElement("div"); g.className = "pk-fly"; g.dataset.s = i < 2 ? "L" : "R"; g.textContent = P(id).name.trim().charAt(0).toUpperCase();
+      g.style.cssText = `left:${a.left}px;top:${a.top}px;width:${a.width}px;height:${a.height}px`;
+      document.body.appendChild(g);
+      const dx = b.left + b.width / 2 - (a.left + a.width / 2), dy = b.top + b.height / 2 - (a.top + a.height / 2), sc = b.width / a.width;
+      const end = () => { g.remove(); pending--; land(i, id); checkReady(); };
+      if (!g.animate) return end();
+      g.animate([
+        { transform: "translate(0,0) scale(1)" },
+        { transform: `translate(${dx * 0.5}px,${dy * 0.5 - 30}px) scale(${(1 + sc) / 2 + 0.3})`, offset: 0.5 },
+        { transform: `translate(${dx}px,${dy}px) scale(${sc})` },
+      ], { duration: 460, easing: "cubic-bezier(.3,.6,.25,1)", fill: "forwards" }).onfinish = end;
+    };
+
+    // build the queue once; draw() only updates it in place -----------------
+    list.innerHTML = state.queue.map((id, i) => {
+      const pt = partnerOf(id), pin = pt && state.queue.includes(pt);
+      return `<li class="min-w-0"><button type="button" data-pk="${id}" aria-pressed="false" class="pk-tile${reduce ? "" : " pk-in"}" style="--i:${i}">
+        <span class="pk-badge num">${i + 1}</span>
+        <span class="min-w-0 flex-1"><span class="pk-fit block whitespace-nowrap font-semibold leading-tight">${esc(P(id).name)}</span>${pin ? `<span class="pk-fit block whitespace-nowrap text-[11px] leading-tight text-optic"><i class="fa-solid fa-link mr-1"></i>Paired with ${esc(P(pt).name)}</span>` : ""}</span>
+        <span class="num hidden shrink-0 text-[11px] text-white/50 sm:block">${P(id).wins || 0}W · ${P(id).games}G</span></button></li>`;
+    }).join("");
+
+    // names always show in full on one line: shrink the text just enough to fit the tile, so the list never needs scrolling
+    const fitNames = () => {
+      list.querySelectorAll(".pk-fit").forEach((el) => {
+        el.style.fontSize = "";
+        let fs = parseFloat(getComputedStyle(el).fontSize);
+        while (el.scrollWidth > el.clientWidth + 0.5 && fs > 8) { fs -= 0.5; el.style.fontSize = fs + "px"; }
+      });
+    };
+    fitNames();
+    requestAnimationFrame(fitNames);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitNames);
+    if (window.ResizeObserver) new ResizeObserver(fitNames).observe(list);
+
+    // no scrolling: if the picker is taller than the screen, squeeze the court and the tile spacing step by step until it all fits
+    const pkCourt = document.getElementById("pkCourt");
+    const fitModal = () => {
+      const mb = document.getElementById("modalBody");
+      if (!mb || !mb.contains(list)) { window.removeEventListener("resize", fitModal); return; }
+      pkCourt.classList.remove("pk-fit"); list.classList.remove("pk-fit");
+      if (window.innerWidth < 640) return; // phones keep the roomier spacing and simply scroll
+      if (mb.scrollHeight <= mb.clientHeight + 1) return;
+      let ch = pkCourt.offsetHeight, tp = 6, gap = 6;
+      pkCourt.classList.add("pk-fit"); list.classList.add("pk-fit");
+      const apply = () => { pkCourt.style.setProperty("--pkCh", ch + "px"); list.style.setProperty("--pkTp", tp + "px"); list.style.setProperty("--pkGap", gap + "px"); };
+      const over = () => mb.scrollHeight > mb.clientHeight + 1;
+      apply();
+      while (over() && ch > 130) { ch -= 6; apply(); }
+      while (over() && tp > 1) { tp -= 1; apply(); }
+      while (over() && ch > 100) { ch -= 4; apply(); }
+      while (over() && gap > 2) { gap -= 1; apply(); }
+    };
+    fitModal();
+    requestAnimationFrame(fitModal);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitModal);
+    window.addEventListener("resize", fitModal);
+
+    const draw = () => {
+      const added = sel.filter((id) => !prev.includes(id));
+      list.querySelectorAll(".pk-tile").forEach((b, i) => {
+        const id = b.dataset.pk, k = sel.indexOf(id), on = k >= 0, bd = b.firstElementChild;
+        b.setAttribute("aria-pressed", on);
+        if (on) b.dataset.s = k < 2 ? "L" : "R"; else delete b.dataset.s;
+        const txt = on ? (k < 2 ? "L" : "R") + ((k % 2) + 1) : String(i + 1);
+        if (bd.textContent !== txt) bd.textContent = txt;
+        if (added.includes(id) && !reduce) { bd.classList.remove("pk-pop"); void bd.offsetWidth; bd.classList.add("pk-pop"); }
+      });
+      const flights = [];
+      for (let i = 0; i < 4; i++) {
+        const id = sel[i] || null;
+        if (id === slotIds[i]) continue;
+        slotIds[i] = id;
+        const slot = slots[i], chip = slot.querySelector(".pk-chip");
+        if (!id) { delete slot.dataset.on; continue; }
+        const pt = partnerOf(id);
+        chip.innerHTML = `<span class="pk-av">${esc(P(id).name.trim().charAt(0).toUpperCase())}</span><span class="pk-nm">${esc(P(id).name)}</span>${pt && sel.includes(pt) ? `<i class="fa-solid fa-link"></i>` : ""}`;
+        if (added.includes(id) && !reduce) { delete slot.dataset.on; flights.push([id, i]); } else land(i, id);
+      }
+      pending += flights.length;
+      flights.forEach(([id, i], n) => setTimeout(() => fly(id, i), n * 80));
+      prev = sel.slice();
+      const l = Math.min(sel.length, 2), r = Math.max(0, sel.length - 2);
+      $("#pkCntL").textContent = `${l}/2`; $("#pkCntR").textContent = `${r}/2`;
+      $("#pkSideL").classList.toggle("full", l === 2); $("#pkSideR").classList.toggle("full", r === 2);
+      const ready = sel.length === 4;
+      go.setAttribute("aria-disabled", !ready); go.style.setProperty("--p", sel.length / 4);
+      $("#pkGoTxt").innerHTML = ready ? `<i class="fa-solid fa-play mr-2 text-xs"></i>Start game` : `Pick ${4 - sel.length} more`;
+      checkReady();
+    };
+
+    list.addEventListener("click", (e) => {
       const b = e.target.closest("[data-pk]"); if (!b) return;
-      const id = b.dataset.pk, k = sel.indexOf(id);
-      if (k >= 0) sel.splice(k, 1); else if (sel.length < 4) sel.push(id);
+      const id = b.dataset.pk, k = sel.indexOf(id), pt = partnerOf(id), ptIn = pt && state.queue.includes(pt);
+      showErr("");
+      if (k >= 0) {
+        // unselecting one half of a pair unselects the other half too
+        const drop = ptIn ? [id, pt] : [id];
+        for (let i = sel.length - 1; i >= 0; i--) if (drop.includes(sel[i])) sel.splice(i, 1);
+      } else if (ptIn) {
+        // a paired player always brings their partner: they need two free spots
+        const left = 4 - sel.length;
+        if (left < 2) {
+          showErr(`${P(id).name} & ${P(pt).name} are paired and must play together. ${left === 1 ? "Only 1 spot left" : "No spots left"}, so unselect someone first.`, [id, pt]);
+          return;
+        }
+        // keep the pair on the same side: if one player is already picked, the pair takes the left side
+        if (sel.length === 1) sel.unshift(id, pt); else sel.push(id, pt);
+      } else if (sel.length < 4) sel.push(id);
+      else { shake(court); return; } // court is full: the court itself bumps back
+      // after unselecting, make sure a remaining pair still sits on the same side
+      if (sel.length === 3) {
+        const pi = sel.findIndex((x) => partnerOf(x) && sel.includes(partnerOf(x)));
+        if (pi >= 0) { const a = sel[pi], bb = partnerOf(a); const rest = sel.filter((x) => x !== a && x !== bb); sel.splice(0, sel.length, a, bb, ...rest); }
+      }
       draw();
     });
     $("#pkCancel").onclick = closeModal;
-    $("#pkGo").onclick = () => {
-      if (sel.length !== 4 || c.players) return;
+    go.onclick = () => {
+      if (c.players) return;
+      if (sel.length !== 4) { // not ready yet: shake the button and the empty spots
+        shake(go); slots.forEach((s, i) => { if (!slotIds[i]) shake(s); });
+        try { navigator.vibrate && navigator.vibrate(40); } catch (_) {}
+        return;
+      }
+      const split = sel.find((x) => { const t = partnerOf(x); return t && state.queue.includes(t) && !sel.includes(t); });
+      if (split) { showErr(`${P(split).name} & ${P(partnerOf(split)).name} are paired and must play together.`, [split, partnerOf(split)]); return; }
       c.players = sel.slice();
       state.queue = state.queue.filter((id) => !sel.includes(id));
       sel.forEach((id) => (P(id).status = "playing"));
@@ -1047,33 +1188,33 @@
     $("#minBar").style.transform = `scaleX(${have / MIN_PLAYERS})`;
 
     // queue
-    const ups = upcomingGames(3); nextInfo = {};
+    const ups = upcomingGames(Math.max(1, state.courts.length)); nextInfo = {}; // one upcoming game per court
     ups.forEach((u) => u.teams.forEach((t, ti) => t.forEach((id, k) => (nextInfo[id] = { g: u.g, partner: t[1 - k], opp: u.teams[1 - ti] }))));
-    const q = state.queue, nf = pickUnits(4), head = nf || q.slice(0, Math.min(4, q.length)), rest = q.filter((id) => !head.includes(id));
+    const q = state.queue;
     $("#queueCount").textContent = q.length ? `${q.length} waiting` : "";
-    if (!q.length) {
-      $("#queueBody").innerHTML = `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">Nobody is waiting. Add at least ${MIN_PLAYERS} players above to start a game.</p>`;
-    } else {
-      const g1 = ups[0];
-      const teamCard = (t, label) => `<div class="min-w-0 rounded-xl border border-optic/25 bg-court-700 px-3 py-2.5"><div class="text-[10px] font-bold uppercase tracking-widest text-optic">${label}</div>${t.map((id) => `<div class="mt-1 truncate text-sm font-semibold leading-snug">${nameOf(id)}</div>`).join("")}</div>`;
-      const matchup = g1
-        ? `<div class="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">${teamCard(g1.teams[0], "Team A")}<span class="num flex h-8 w-8 items-center justify-center rounded-full bg-optic font-display text-[11px] font-extrabold text-court-900">VS</span>${teamCard(g1.teams[1], "Team B")}</div>`
-        : `<div class="mt-3 rounded-xl border border-dashed border-optic/30 px-3 py-3 text-sm text-white/70">Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start</div>`;
-      const later = ups.slice(1).map((u) => `<li class="flex items-center gap-3 rounded-xl bg-court-700 px-3 py-2.5 text-sm"><span class="num shrink-0 rounded-full bg-optic/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-optic">Game ${u.g}</span><span class="min-w-0 truncate">${teamTxt(u.teams[0])} <span class="text-white/40">vs</span> ${teamTxt(u.teams[1])}</span></li>`).join("");
-      $("#queueBody").innerHTML = `
-        <div class="overflow-hidden rounded-2xl border border-optic/30 bg-optic/10">
-          <div class="px-3.5 pb-3 pt-3.5">
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-2 font-display text-base font-bold text-optic"><i class="fa-solid fa-bolt"></i>Next game</div>
-              <span class="rounded-full bg-optic px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-court-900">Up next</span>
-            </div>
-            ${matchup}
-          </div>
-          <ul class="divide-y divide-white/10 border-t border-optic/20 bg-court-800/60 px-3.5">${head.map((id, i) => queueRow(id, i)).join("")}</ul>
+    // queue (sidebar): everyone who is waiting, in line order
+    $("#queueBody").innerHTML = q.length
+      ? `<ul class="divide-y divide-white/10 px-1">${q.map((id, i) => queueRow(id, i)).join("")}</ul>`
+      : `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55">Nobody is waiting. Add at least ${MIN_PLAYERS} players above to start a game.</p>`;
+
+    // next games (between the courts and the finished games): one per court
+    const teamCard = (t, label) => `<div class="min-w-0 rounded-xl border border-optic/25 bg-court-700 px-3 py-2.5"><div class="text-[10px] font-bold uppercase tracking-widest text-optic">${label}</div>${t.map((id) => `<div class="mt-1 truncate text-sm font-semibold leading-snug">${nameOf(id)}</div>`).join("")}</div>`;
+    const nextCard = (body, badge) => `
+      <div class="min-w-0 overflow-hidden rounded-2xl border border-optic/30 bg-optic/10 px-3.5 pb-3.5 pt-3.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 font-display text-base font-bold text-optic"><i class="fa-solid fa-bolt"></i>Next game</div>
+          <span class="rounded-full bg-optic px-2.5 py-0.5 text-[10px] font-extrabold uppercase tracking-wider text-court-900">${badge}</span>
         </div>
-        ${later ? `<div class="mt-4"><div class="px-1 text-xs font-bold uppercase tracking-widest text-white/45">Then</div><ul class="mt-2 space-y-1.5">${later}</ul><p class="mt-2 px-1 text-xs text-white/40">Later games can change after results.</p></div>` : ""}
-        ${rest.length ? `<ul class="mt-3 divide-y divide-white/10 px-1">${rest.map((id, i) => queueRow(id, i + head.length)).join("")}</ul>` : ""}`;
-    }
+        ${body}
+      </div>`;
+    // free courts come first, so game 1 is always the one "Start next game" puts on the first free court
+    const courtOrder = [...state.courts.filter((c) => !c.players), ...state.courts.filter((c) => c.players)];
+    $("#nextBody").innerHTML = ups.length
+      ? ups.map((u, i) => {
+          const c = courtOrder[i];
+          return nextCard(`<div class="mt-3 grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2">${teamCard(u.teams[0], "Team A")}<span class="num flex h-8 w-8 items-center justify-center rounded-full bg-optic font-display text-[11px] font-extrabold text-court-900">VS</span>${teamCard(u.teams[1], "Team B")}</div>`, c ? esc(c.name) : "Up next");
+        }).join("")
+      : `<p class="rounded-xl border border-dashed border-white/20 p-5 text-center text-sm text-white/55 md:col-span-2 lg:col-span-1 xl:col-span-2">${q.length ? `Need ${4 - q.length} more ${4 - q.length === 1 ? "player" : "players"} to start the next game.` : `The next games appear here once at least ${MIN_PLAYERS} players are waiting.`}</p>`;
 
     // break
     $("#breakWrap").classList.toggle("hidden", !brk.length);
@@ -1197,7 +1338,8 @@
     { sel: "#segPartner", title: "Rotating or fixed partner", body: "Rotating partner mixes teams so players are not paired with a recent teammate when another split is possible. Fixed partner keeps pairs together: the queue is read in twos (1 and 2 play 3 and 4), and winners and losers move around as the same pairs." },
     { sel: "#btnFillAll", title: "Auto-fill courts", body: "Switch this on and empty courts fill themselves from the queue, including right after a game ends. Leave it off and nothing is added automatically: you start each game yourself with Start next game or Choose players." },
     { sel: "#courts article", title: "Courts", body: "Each court shows who is playing on the left and right side, plus a running game timer. On an empty court, Start next game takes the next four in line, while Choose players lets you pick exactly who plays and which side. Tap the swap arrow beside a name to choose who replaces them. Tap End game when the match is over and pick the winning side." },
-    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. The highlighted Next game block shows the next four, who is paired with whom and who they play, with the games after it listed below. Each waiting player also shows their partner. Use the people icon to pair two players so they always play on the same team (optional), the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
+    { sel: "#sec-next", title: "Next games", body: "Below the courts you see the next game for each court, labeled with its court number, with who is paired with whom and who they play. Free courts come first, so the first card is the game Start next game will put on court." },
+    { sel: "#sec-queue > div", title: "The queue", body: "Players are called in order. Players are called in order, and each waiting player shows their partner. Each waiting player also shows their partner. Use the people icon to pair two players so they always play on the same team (optional), the cup to send someone on break (they appear under On break with a Rejoin button), or the X to remove them." },
     { sel: "#sec-log", title: "Finished games", body: "Every completed game is listed here with the winners marked by a trophy. Use Clear if you want to wipe the list without ending the session." },
     { sel: "#sec-leaderboard > div", title: "Leaderboard", body: "A live ranking of everyone who has played, updated after every game. Players are ordered by wins, and on equal wins the one with fewer games played ranks higher. A glowing dot means the player is on court right now, and the thin bar shows win rate." },
     { sel: '[data-a="finish"]', title: "Complete Open Play", body: "When the session is over, this shows the final ranking by wins (fewer games played breaks ties) and lets you save the results as a CSV or as an image for Instagram and Facebook (Story 9:16 or Post 1:1). Then the players, courts and history are cleared for the next session." },
